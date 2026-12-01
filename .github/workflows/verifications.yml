@@ -28,17 +28,22 @@ jobs:
         id: find
         shell: bash
         run: |
-          list=$(find . -maxdepth 4 -name tsconfig.json \
+          list=$(find . -maxdepth 6 -name tsconfig.json \
                    -not -path '*/node_modules/*' -not -path '*/.git/*' -not -path '*/dist/*' -not -path '*/.next/*' \
                    -exec dirname {} \; | sort -u | while read -r d; do
                    if [ -f "$d/package.json" ]; then echo "${d#./}"; fi
                  done || true)
           list=$(printf '%s\n' "$list" | sed 's/^$//' | sed '/^$/d' | sed 's/^\.$/./' )
           [ -n "$list" ] || list=""
-          json=$(printf '%s\n' "$list" | sed '/^$/d' | head -n 10 | jq -R . | jq -cs .)
+          total=$(printf '%s\n' "$list" | sed '/^$/d' | wc -l)
+          json=$(printf '%s\n' "$list" | sed '/^$/d' | head -n 50 | jq -R . | jq -cs .)
+          if [ "$total" -gt 50 ]; then
+            echo "::warning::$total projets trouvés, seuls les 50 premiers sont vérifiés."
+            echo "Attention : $total projets trouvés, seuls les 50 premiers sont vérifiés." >> "$GITHUB_STEP_SUMMARY"
+          fi
           echo "projects=$json" >> "$GITHUB_OUTPUT"
           if [ "$json" = "[]" ]; then
-            echo "Aucun projet TypeScript (package.json + tsconfig.json, jusqu'à 4 niveaux) : rien à vérifier." >> "$GITHUB_STEP_SUMMARY"
+            echo "Aucun projet TypeScript (package.json + tsconfig.json, jusqu'à 6 niveaux) : rien à vérifier." >> "$GITHUB_STEP_SUMMARY"
           else
             echo "Projets vérifiés : $json" >> "$GITHUB_STEP_SUMMARY"
           fi
@@ -66,7 +71,9 @@ jobs:
           lockdir=""
           cur="$dir"
           while :; do
-            if ls "$cur"/pnpm-lock.yaml "$cur"/yarn.lock "$cur"/bun.lockb "$cur"/bun.lock "$cur"/package-lock.json >/dev/null 2>&1; then lockdir="$cur"; break; fi
+            for lf in pnpm-lock.yaml yarn.lock bun.lockb bun.lock package-lock.json; do
+              if [ -f "$cur/$lf" ]; then lockdir="$cur"; break 2; fi
+            done
             [ "$cur" = "." ] && break
             cur=$(dirname "$cur")
           done
