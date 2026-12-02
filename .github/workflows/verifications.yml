@@ -1,0 +1,157 @@
+name: Vérifications
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+      - master
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  detect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      projects: ${{ steps.find.outputs.projects }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Trouver les projets TypeScript
+        id: find
+        shell: bash
+        run: |
+          list=$(find . -maxdepth 6 -name tsconfig.json \
+                   -not -path '*/node_modules/*' -not -path '*/.git/*' -not -path '*/dist/*' -not -path '*/.next/*' \
+                   -exec dirname {} \; | sort -u | while read -r d; do
+                   if [ -f "$d/package.json" ]; then echo "${d#./}"; fi
+                 done || true)
+          list=$(printf '%s\n' "$list" | sed 's/^$//' | sed '/^$/d' | sed 's/^\.$/./' )
+          [ -n "$list" ] || list=""
+          total=$(printf '%s\n' "$list" | awk 'NF' | wc -l)
+          json=$(printf '%s\n' "$list" | awk 'NF && n<50 {print; n++}' | jq -R . | jq -cs .)
+          if [ "$total" -gt 50 ]; then
+            echo "::warning::$total projets trouvés, seuls les 50 premiers sont vérifiés."
+            echo "Attention : $total projets trouvés, seuls les 50 premiers sont vérifiés." >> "$GITHUB_STEP_SUMMARY"
+          fi
+          echo "projects=$json" >> "$GITHUB_OUTPUT"
+          if [ "$json" = "[]" ]; then
+            echo "Aucun projet TypeScript (package.json + tsconfig.json, jusqu'à 6 niveaux) : rien à vérifier." >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "Projets vérifiés : $json" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+  check:
+    needs: detect
+    if: needs.detect.outputs.projects != '[]'
+    name: typecheck (${{ matrix.dir }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        dir: ${{ fromJSON(needs.detect.outputs.projects) }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Détecter le gestionnaire
+        id: detect
+        shell: bash
+        env:
+          DIR: ${{ matrix.dir }}
+        run: |
+          dir="$DIR"
+          lockdir=""
+          cur="$dir"
+          while :; do
+            for lf in pnpm-lock.yaml yarn.lock bun.lockb bun.lock package-lock.json; do
+              if [ -f "$cur/$lf" ]; then lockdir="$cur"; break 2; fi
+            done
+            [ "$cur" = "." ] && break
+            cur=$(dirname "$cur")
+          done
+          [ -n "$lockdir" ] || lockdir="$dir"
+          cd "$lockdir"
+          if   [ -f pnpm-lock.yaml ];    then pm=pnpm
+          elif [ -f yarn.lock ];         then if grep -q '^__metadata:' yarn.lock || [ -f .yarnrc.yml ]; then pm=yarn-berry; else pm=yarn; fi
+          elif [ -f bun.lockb ] || [ -f bun.lock ]; then pm=bun
+          elif [ -f package-lock.json ]; then pm=npm
+          else pm=npm-nolock; fi
+          cd "$GITHUB_WORKSPACE/$dir"
+          nodefile=""
+          cur="$dir"
+          while :; do
+            for f in .nvmrc .node-version; do
+              if [ -f "$GITHUB_WORKSPACE/$cur/$f" ]; then nodefile="$cur/$f"; break 2; fi
+            done
+            [ "$cur" = "." ] && break
+            cur=$(dirname "$cur")
+          done
+          {
+            echo "lockdir=$lockdir"
+            echo "pm=$pm"
+            echo "nodefile=$nodefile"
+          } >> "$GITHUB_OUTPUT"
+          echo "Projet : \`$dir\` — dépendances : \`$lockdir\` — gestionnaire : $pm" >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ steps.detect.outputs.nodefile == '' && '22' || '' }}
+          node-version-file: ${{ steps.detect.outputs.nodefile }}
+          cache: ${{ steps.detect.outputs.pm == 'npm' && 'npm' || '' }}
+          cache-dependency-path: ${{ steps.detect.outputs.pm == 'npm' && format('{0}/package-lock.json', steps.detect.outputs.lockdir) || '' }}
+
+      - uses: oven-sh/setup-bun@v2
+        if: steps.detect.outputs.pm == 'bun'
+
+      - name: Installer les dépendances
+        working-directory: ${{ steps.detect.outputs.lockdir }}
+        shell: bash
+        run: |
+          case "${{ steps.detect.outputs.pm }}" in
+            pnpm)  corepack enable && (grep -q '"packageManager"' package.json 2>/dev/null || corepack prepare pnpm@12 --activate) && pnpm install --frozen-lockfile ;;
+            yarn)  corepack enable && (grep -q '"packageManager"' package.json 2>/dev/null || corepack prepare yarn@1 --activate) && yarn install --frozen-lockfile ;;
+            yarn-berry) corepack enable && (grep -q '"packageManager"' package.json 2>/dev/null || corepack prepare yarn@stable --activate) && yarn install --immutable ;;
+            bun)   bun install --frozen-lockfile ;;
+            npm)   npm ci ;;
+            *)     npm install --no-audit --no-fund ;;
+          esac
+
+      - name: Déclarations Next.js (next-env.d.ts)
+        working-directory: ${{ matrix.dir }}
+        shell: bash
+        run: |
+          if [ ! -f next-env.d.ts ] && node -e "const p=require('./package.json');process.exit((p.dependencies||{}).next||(p.devDependencies||{}).next?0:1)"; then
+            printf '/// <reference types="next" />\n/// <reference types="next/image-types/global" />\n' > next-env.d.ts
+            echo "next-env.d.ts généré pour la vérification." >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Vérifier les types (tsc --noEmit)
+        working-directory: ${{ matrix.dir }}
+        shell: bash
+        run: |
+          case "${{ steps.detect.outputs.pm }}" in
+            pnpm) pnpm exec tsc --noEmit ;;
+            yarn|yarn-berry) yarn tsc --noEmit ;;
+            bun)  bunx tsc --noEmit ;;
+            *)    npx --no-install tsc --noEmit ;;
+          esac
+
+  typecheck:
+    needs: [detect, check]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Résultat global
+        shell: bash
+        run: |
+          echo "detect=${{ needs.detect.result }} check=${{ needs.check.result }}"
+          [ "${{ needs.detect.result }}" = "success" ] || exit 1
+          case "${{ needs.check.result }}" in success|skipped) exit 0 ;; *) exit 1 ;; esac
