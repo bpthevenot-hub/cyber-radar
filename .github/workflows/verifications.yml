@@ -35,8 +35,8 @@ jobs:
                  done || true)
           list=$(printf '%s\n' "$list" | sed 's/^$//' | sed '/^$/d' | sed 's/^\.$/./' )
           [ -n "$list" ] || list=""
-          total=$(printf '%s\n' "$list" | sed '/^$/d' | wc -l)
-          json=$(printf '%s\n' "$list" | sed '/^$/d' | head -n 50 | jq -R . | jq -cs .)
+          total=$(printf '%s\n' "$list" | awk 'NF' | wc -l)
+          json=$(printf '%s\n' "$list" | awk 'NF && n<50 {print; n++}' | jq -R . | jq -cs .)
           if [ "$total" -gt 50 ]; then
             echo "::warning::$total projets trouvés, seuls les 50 premiers sont vérifiés."
             echo "Attention : $total projets trouvés, seuls les 50 premiers sont vérifiés." >> "$GITHUB_STEP_SUMMARY"
@@ -86,8 +86,13 @@ jobs:
           else pm=npm-nolock; fi
           cd "$GITHUB_WORKSPACE/$dir"
           nodefile=""
-          for f in .nvmrc .node-version; do
-            if [ -f "$f" ]; then nodefile="$dir/$f"; break; fi
+          cur="$dir"
+          while :; do
+            for f in .nvmrc .node-version; do
+              if [ -f "$GITHUB_WORKSPACE/$cur/$f" ]; then nodefile="$cur/$f"; break 2; fi
+            done
+            [ "$cur" = "." ] && break
+            cur=$(dirname "$cur")
           done
           {
             echo "lockdir=$lockdir"
